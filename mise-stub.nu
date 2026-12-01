@@ -49,13 +49,13 @@ def derive_default_binary_name [tool_spec: string] {
 
 def fallback_binary_names_for_tool [tool_spec: string] {
     match $tool_spec {
-        "aqua:Byron/dua-cli" => ["dua"],
+        "github:Byron/dua-cli" => ["dua"],
         "aqua:docker/cli" => ["docker"],
         "aqua:docker/buildx" => ["docker-cli-plugin-docker-buildx"],
         "aqua:docker/compose" => ["docker-cli-plugin-docker-compose"],
-        "aqua:astral-sh/uv" => ["uv", "uvx"],
-        "aqua:bufbuild/buf" => ["buf", "protoc-gen-buf-breaking", "protoc-gen-buf-lint"],
-        "aqua:GoogleContainerTools/skaffold" => ["skaffold-darwin-arm64"],
+        "github:astral-sh/uv" => ["uv", "uvx"],
+        "github:bufbuild/buf" => ["buf", "protoc-gen-buf-breaking", "protoc-gen-buf-lint"],
+        "github:GoogleContainerTools/skaffold" => ["skaffold"],
         "github:BurntSushi/ripgrep" => ["rg"],
         "github:lvillis/tcping-rs" => ["tcping"],
         "github:nushell/nushell" => [
