@@ -343,17 +343,22 @@ def build_docker_wrapper_content [] {
     $content
 }
 
-def build_yq_wrapper_content [] {
-    mut content = "#!/bin/sh\n"
-    $content = ($content + "# Get the directory where this script lives\n")
-    $content = ($content + "DIR=\"\$(dirname \"\$(readlink -f \"\$0\")\")\"\n")
-    $content = ($content + "\n")
-    $content = ($content + "bin=yq_$(uname -s | tr A-Z a-z)_$(uname -m | sed -e 's/x86_64/amd64/; s/aarch64/arm64/')\n")
-    $content = ($content + "cp $DIR/yq.toml $DIR/$bin\n")
-    $content = ($content + "# Run mise tool-stub with trusted config\n")
-    $content = ($content + "\"$DIR/../libexec/lazy-mise\" trust -y -a -q .\n")
-    $content = ($content + "exec \"$DIR/../libexec/lazy-mise\" tool-stub \"$DIR/$bin\" \"$@\"\n")
-    $content
+export def build_yq_wrapper_content [] {
+    [
+        "#!/bin/sh"
+        "set -e"
+        "DIR=\"$(dirname \"$(readlink -f \"$0\")\")\""
+        ""
+        "bin=\"yq_$(uname -s | tr A-Z a-z)_$(uname -m | sed -e 's/x86_64/amd64/; s/aarch64/arm64/')\""
+        "if ! cmp -s \"$DIR/yq.toml\" \"$DIR/$bin\" 2>/dev/null; then"
+        "    tmp=\"$DIR/.$bin.$$\""
+        "    cp \"$DIR/yq.toml\" \"$tmp\""
+        "    mv -f \"$tmp\" \"$DIR/$bin\" || { rm -f \"$tmp\"; exit 1; }"
+        "fi"
+        "\"$DIR/../libexec/lazy-mise\" trust -y -a -q ."
+        "exec \"$DIR/../libexec/lazy-mise\" tool-stub \"$DIR/$bin\" \"$@\""
+        ""
+    ] | str join "\n"
 }
 
 # Build TOML configuration content
@@ -404,8 +409,8 @@ export def build_toml_content [binary_info: record, tool_data: record, is_musl_v
                 $content = ($content + $"size = ($platform_data.size)\n")
             }
 
-            # Handle Windows .exe extension
-            if ($platform_name | str contains "windows") and (not ($binary_info.clean_name | str ends-with ".exe")) {
+            let win_ext = ($binary_info.clean_name | path parse | get extension | str lowercase)
+            if ($platform_name | str contains "windows") and ($win_ext not-in ["exe" "cmd" "bat" "ps1" "com" "sh"]) {
                 $content = ($content + $"bin = \"($binary_info.clean_name).exe\"\n")
             }
 

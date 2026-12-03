@@ -53,7 +53,37 @@ export def build_binary_mapping [] {
     $binary_map
 }
 
-# Build tool mapping from installation directories
+def read_backend_spec [dir: string] {
+    let backend = ($dir | path join ".mise.backend")
+    let backend_toml = ($dir | path join ".mise.backend.toml")
+
+    if ($backend | path exists) {
+        let raw = (open --raw $backend)
+        let parsed = try { $raw | from json } catch { null }
+        if ($parsed != null) and (($parsed | describe -d).type == "record") {
+            let full = ($parsed.full? | default "")
+            if ($full | is-not-empty) { $full } else { $parsed.short? | default "" }
+        } else {
+            let lines = ($raw | lines | where {|l| ($l | str trim | is-not-empty) })
+            if ($lines | is-empty) {
+                ""
+            } else {
+                $lines | where ($it | str contains ":") | first | default ($lines | first)
+            }
+        }
+    } else if ($backend_toml | path exists) {
+        let parsed = (open --raw $backend_toml | from toml)
+        if ($parsed != null) and (($parsed | describe -d).type == "record") {
+            let full = ($parsed.full? | default "")
+            if ($full | is-not-empty) { $full } else { $parsed.short? | default "" }
+        } else {
+            ""
+        }
+    } else {
+        ""
+    }
+}
+
 export def build_tool_mapping [installs_dir: string] {
     if not ($installs_dir | path exists) {
         return {}
@@ -62,11 +92,8 @@ export def build_tool_mapping [installs_dir: string] {
     ls $installs_dir | where type == dir | each {|d|
         let dir = $d.name
 
-        let backend = ($dir | path join ".mise.backend")
-        if not ($backend | path exists) { return }
-
-        let lines = (open $backend | lines)
-        let pkg = ($lines | where ($it | str contains ":") | first | default ($lines | first))
+        let pkg = (read_backend_spec $dir)
+        if ($pkg | is-empty) { return }
 
         let latest_link = try {
             ls $dir
@@ -89,14 +116,16 @@ export def build_tool_mapping [installs_dir: string] {
     | reduce -f {} {|it, acc| $acc | upsert $it.bin $it.pkg }
 }
 
-# Find all executable files in a directory tree
 export def find_executable_files [base_path: string] {
-    glob $"($base_path)/**/*"
+    if not ($base_path | path exists) {
+        return []
+    }
+
+    do { cd $base_path; glob "**/*" }
     | where {|f| ($f | path type) == "file" }
     | where {|f| try { ^test -x $f; true } catch { false } }
 }
 
-# Find binaries for a tool spec from binary mapping
 export def find_tool_binaries [tool_spec: string, binary_map: record] {
     $binary_map
     | items {|k, v| {binary: $k, spec: $v}}
@@ -111,7 +140,6 @@ export def find_tool_binaries [tool_spec: string, binary_map: record] {
     | uniq
 }
 
-# Clean platform suffixes from binary names
 export def clean_binary_name [name: string] {
     let patterns = [
         "_linux_amd64", "_linux_arm64", "_darwin_amd64", "_darwin_arm64", "_windows_amd64",
@@ -119,11 +147,19 @@ export def clean_binary_name [name: string] {
         "_macos_arm64", "_macos-arm64", "_x86_64", "_amd64", "_arm64"
     ]
 
-    mut clean_name = $name
+    let has_exe = ($name | str ends-with ".exe")
+    mut stem = if $has_exe {
+        $name | str replace -r '\.exe$' ""
+    } else {
+        $name
+    }
+
     for pattern in $patterns {
-        if ($clean_name | str ends-with $pattern) {
-            $clean_name = ($clean_name | str replace $pattern "")
+        if ($stem != $pattern) and ($stem | str ends-with $pattern) {
+            $stem = ($stem | str replace -r $"($pattern | str escape-regex)$" "")
+            break
         }
     }
-    $clean_name
+
+    if $has_exe { $"($stem).exe" } else { $stem }
 }

@@ -4,7 +4,10 @@
 # Creates a test mise.toml and verifies stub generation
 
 use std assert
-use mise-stub.nu [build_toml_content]
+use mise-core.nu [build_tool_mapping, clean_binary_name, find_executable_files]
+use mise-lockfile.nu [current_pid_namespace, generate_expanded_lockfile, resolve_lockfile_path, rewrite_staged_lock_paths, with_lockfile_mutex]
+use mise-platform.nu [parse_aqua_platform_preference]
+use mise-stub.nu [build_toml_content, build_yq_wrapper_content]
 
 def main [] {
     print "🧪 Running mise-lazybox.nu unit tests..."
@@ -29,6 +32,7 @@ def run_tests_in_directory [test_dir: string, original_dir: string] {
     test_docker_cli_multiplatform
     test_stub_generation
     test_alpine_variant_generation
+    test_regressions $original_dir
     test_integration $original_dir
 }
 
@@ -373,6 +377,482 @@ def test_should_generate_alpine_variant [tool: record] {
 
     # Generate Alpine variant if we have the fallback case
     $has_musl_amd64 and (not $has_musl_arm64) and $has_gnu_arm64
+}
+
+def test_regressions [original_dir: string] {
+    print "🛡️  Running lazybox regression tests..."
+
+    # Upstream aqua-registry files contain integer replacement keys (`386: i386`) that
+    # fail default `from yaml` unless `--key-resolution verbatim` is used.
+    let aqua_yaml = "packages:\n  - type: github_release\n    replacements:\n      386: i386\n      linux-musl: linux-gnu\n"
+    assert ((parse_aqua_platform_preference $aqua_yaml "linux-amd64") == "gnu")
+
+    # Mise 2026.x writes `.mise.backend.toml` (`short`/`full`) instead of `.mise.backend`.
+    let installs_root = "./reg_installs"
+    let bat_dir = ($installs_root | path join "aqua-sharkdp-bat")
+    let bat_ver = ($bat_dir | path join "0.26.1")
+    mkdir ($bat_ver | path join "bin")
+    "short = \"bat\"\nfull = \"aqua:sharkdp/bat\"\n" | save -f ($bat_dir | path join ".mise.backend.toml")
+    "#!/bin/sh\n" | save -f ($bat_ver | path join "bin" "bat")
+    chmod +x ($bat_ver | path join "bin" "bat")
+    ln -sf ($bat_ver | path expand) ($bat_dir | path join "latest")
+
+    let jq_dir = ($installs_root | path join "github-jqlang-jq")
+    let jq_ver = ($jq_dir | path join "jq-1.8.1")
+    mkdir ($jq_ver | path join "bin")
+    "{\"short\":\"jq\",\"full\":\"github:jqlang/jq\"}\n" | save -f ($jq_dir | path join ".mise.backend")
+    "#!/bin/sh\n" | save -f ($jq_ver | path join "bin" "jq")
+    chmod +x ($jq_ver | path join "bin" "jq")
+    ln -sf ($jq_ver | path expand) ($jq_dir | path join "latest")
+
+    let mapping = (build_tool_mapping $installs_root)
+    assert (($mapping | get bat) == "aqua:sharkdp/bat@0.26.1")
+    assert (($mapping | get jq) == "github:jqlang/jq@jq-1.8.1")
+
+    # `wax` parses `[`, `]`, `(`, `)` in interpolated `glob $"($base_path)/**/*"`;
+    # `do { cd $base_path; glob "**/*" }` treats `$base_path` literally.
+    let special_dir = "./dir [v1] (arm64)/bin"
+    mkdir $special_dir
+    "#!/bin/sh\n" | save -f ($special_dir | path join "special-bin")
+    chmod +x ($special_dir | path join "special-bin")
+    "notes" | save -f ($special_dir | path join "readme.txt")
+    let found_execs = (find_executable_files "./dir [v1] (arm64)" | each {|f| $f | path basename })
+    assert ($found_execs == ["special-bin"])
+    assert ((find_executable_files "./missing-[dir]") == [])
+
+    # Strip at most one trailing platform suffix rather than cascading or stripping middle tokens.
+    assert ((clean_binary_name "qemu_x86_64_linux_amd64") == "qemu_x86_64")
+    assert ((clean_binary_name "tool_arm64_helper_arm64") == "tool_arm64_helper")
+    assert ((clean_binary_name "yq_windows_amd64.exe") == "yq.exe")
+
+    # Mise locks `.mise.toml` to `mise.lock` (never `.mise.lock`), and `generate_expanded_lockfile`
+    # must honor `$lockfile_path` and `$update_lock`.
+    assert ((resolve_lockfile_path "./.mise.toml") == "./mise.lock")
+    assert ((resolve_lockfile_path ".mise.toml") == "./mise.lock")
+
+    let dot_dir = (mktemp -d)
+    let isolated_dir = (mktemp -d)
+    try {
+        let trust_paths = ([($dot_dir | path expand) ($isolated_dir | path expand)] | str join (char esep))
+        with-env {MISE_TRUSTED_CONFIG_PATHS: $trust_paths} {
+            let local_bin = (($dot_dir | path expand) | path join "localtool")
+            "#!/bin/sh\n" | save -f $local_bin
+            chmod +x $local_bin
+            $"[settings]\nlockfile = true\n[tools.\"http:localtool\"]\nversion = \"1.0.0\"\nurl = \"file://($local_bin)\"\n" | save -f ($dot_dir | path join ".mise.toml")
+
+            let custom_lock = ($dot_dir | path join "custom.lock")
+            let real_lock = ($dot_dir | path join "mise.lock")
+            let bogus_dot_lock = ($dot_dir | path join ".mise.lock")
+
+            generate_expanded_lockfile ($dot_dir | path join ".mise.toml") $custom_lock false $real_lock
+            assert ($custom_lock | path exists)
+            assert ((open --raw $custom_lock) | str contains "http:localtool")
+            assert (not ($real_lock | path exists))
+            assert (not ($bogus_dot_lock | path exists))
+
+            generate_expanded_lockfile ($dot_dir | path join ".mise.toml") $real_lock true $real_lock
+            assert ($real_lock | path exists)
+            assert ((open --raw $real_lock) | str contains "http:localtool")
+            assert (not ($bogus_dot_lock | path exists))
+
+            # Selecting `.mise.host.toml` beside `.mise.toml` must lock `.mise.host.toml` into `mise.host.lock`,
+            # never leaving `mise.host.lock` empty while touching `mise.lock`.
+            let host_bin = (($dot_dir | path expand) | path join "hosttool")
+            "#!/bin/sh\n" | save -f $host_bin
+            chmod +x $host_bin
+            $"[settings]\nlockfile = true\n[tools.\"http:hosttool\"]\nversion = \"2.0.0\"\nurl = \"file://($host_bin)\"\n" | save -f ($dot_dir | path join ".mise.host.toml")
+            let host_lock = ($dot_dir | path join "mise.host.lock")
+            generate_expanded_lockfile ($dot_dir | path join ".mise.host.toml") $host_lock true $host_lock
+            assert ($host_lock | path exists)
+            assert ((open --raw $host_lock) | str contains "http:hosttool")
+            assert (not ((open --raw $host_lock) | str contains "http:localtool"))
+
+            # Output-only failure (e.g. unwritable/conflicting output parent) must restore
+            # the project's pre-existing lockfile or remove a newly created one.
+            let prev_host_lock = (open --raw $host_lock)
+            let blocker = ($dot_dir | path join "not-a-dir")
+            "file\n" | save -f $blocker
+            let bad_out = ($blocker | path join "out.lock")
+            let failed_existing = (try {
+                generate_expanded_lockfile ($dot_dir | path join ".mise.host.toml") $bad_out false $host_lock --reset
+                false
+            } catch { true })
+            assert $failed_existing
+            assert ((open --raw $host_lock) == $prev_host_lock)
+
+            rm -f $host_lock
+            let isolated_out = ($isolated_dir | path join "isolated-out.lock")
+            let sub_parent = ($isolated_dir | path join "workspace")
+            let sub_plugins = ($sub_parent | path join "plugins")
+            let sub_sibling = ($sub_plugins | path join "pronto")
+            let sub_s1 = ($sub_plugins | path join "s1")
+            let sub_proj = ($sub_plugins | path join (if $nu.os-info.name == "windows" { "proj_sub" } else { 'proj"quoted' }))
+            let sub_tasks = ($sub_proj | path join ".mise" "tasks")
+            mkdir ($sub_parent | path join ".git") $sub_sibling $sub_s1 $sub_tasks
+            "3.1.4\n" | save -f ($sub_sibling | path join "SIBLING_VER")
+            let sib_bin = (($sub_sibling | path expand) | path join "sibtool")
+            "#!/bin/sh\n" | save -f $sib_bin
+            chmod +x $sib_bin
+            let sub_bin = (($sub_proj | path expand) | path join "hosttool")
+            "#!/bin/sh\n" | save -f $sub_bin
+            chmod +x $sub_bin
+            "4.2.0\n" | save -f ($sub_proj | path join "tools.lazybox-lock-helper")
+            r##'#!/bin/sh
+#MISE tools={"http:tasktool" = {version = "{{ exec(command='cat tools.lazybox-lock-helper') | trim }}", url = "file://{{config_root}}/hosttool"}}
+echo ok
+'## | save -f ($sub_tasks | path join "my-task")
+            chmod +x ($sub_tasks | path join "my-task")
+            $"[settings]\nlockfile = true\n[tools.\"http:hosttool\"]\nversion = \"{{ exec\(command='cat ../../plugins/pronto/SIBLING_VER'\) | trim }}\"\nurl = \"file://{{config_root}}/hosttool\"\n[tools.\"http:sibtool\"]\nversion = \"1.0.0\"\nurl = \"file://{{ config_root | dirname }}/pronto/sibtool\"\n" | save -f ($sub_proj | path join ".mise.host.toml")
+            let sub_out = ($isolated_dir | path join "sub-out.lock")
+            let sub_real = ($sub_proj | path join "mise.host.lock")
+            generate_expanded_lockfile ($sub_proj | path join ".mise.host.toml") $sub_out false $sub_real
+            let sub_parsed = (open --raw $sub_out | from toml)
+            let sub_entry = ($sub_parsed | get tools | get "http:hosttool" | first)
+            let sib_entry = ($sub_parsed | get tools | get "http:sibtool" | first)
+            let task_entry = ($sub_parsed | get tools | get "http:tasktool" | first)
+            assert ($sub_entry.version == "3.1.4")
+            assert (($sub_entry | get "platforms.macos-arm64" | get url) == $"file://(($sub_proj | path expand))/hosttool")
+            assert (($sib_entry | get "platforms.macos-arm64" | get url) == $"file://(($sub_sibling | path expand))/sibtool")
+            assert ($task_entry.version == "4.2.0")
+            assert (not ($sub_real | path exists))
+            assert ((ls -a $sub_s1 | where {|x| ($x.name | path basename) not-in ["." ".."] }) | is-empty)
+
+            if $nu.os-info.name != "windows" {
+                let ind_top = ($isolated_dir | path join "indirect-top")
+                let ind_parent = ($ind_top | path join "indirect-parent")
+                let ind_proj = ($ind_parent | path join "my-named-proj")
+                mkdir $ind_proj
+                "6.1.0\n" | save -f ($ind_top | path join "INDIRECT2_VER")
+                "#!/bin/sh\ncat ../../INDIRECT2_VER\n" | save -f ($ind_proj | path join "common.sh")
+                "#!/bin/sh\nif [ \"$(basename \"$PWD\")\" != \"my-named-proj\" ]; then exit 1; fi\n. ./common.sh\n" | save -f ($ind_proj | path join "version.sh")
+                chmod +x ($ind_proj | path join "version.sh") ($ind_proj | path join "common.sh")
+                let ind_bin = (($ind_proj | path expand) | path join "indtool")
+                "#!/bin/sh\n" | save -f $ind_bin
+                chmod +x $ind_bin
+                $"[settings]\nlockfile = true\n[tools.\"http:indtool\"]\nversion = \"{{ exec\(command='sh version.sh'\) | trim }}\"\nurl = \"file://{{config_root}}/indtool\"\n" | save -f ($ind_proj | path join ".mise.toml")
+                let ind_out = ($isolated_dir | path join "ind-out.lock")
+                generate_expanded_lockfile ($ind_proj | path join ".mise.toml") $ind_out true ($ind_proj | path join "mise.lock")
+                assert ((((open --raw $ind_out | from toml | get tools | get "http:indtool" | first).version)) == "6.1.0")
+
+                let unlistable_parent = ($isolated_dir | path join "unlistable-parent")
+                let shared_files = ($unlistable_parent | path join "shared files")
+                let standalone_proj = ($unlistable_parent | path join "standalone")
+                mkdir $shared_files $standalone_proj
+                "5.0.0\n" | save -f ($shared_files | path join "EXT_VER")
+                let st_bin = (($standalone_proj | path expand) | path join "sttool")
+                "#!/bin/sh\n" | save -f $st_bin
+                chmod +x $st_bin
+                r##'
+[settings]
+lockfile = true
+[tools."http:sttool"]
+version = "{{ exec(command=\"cat '../shared files/EXT_VER'\") | trim }}"
+url = "file://{{config_root}}/sttool"
+'## | str trim --left | save -f ($standalone_proj | path join ".mise.toml")
+                chmod 0111 $unlistable_parent
+                let st_out = ($isolated_dir | path join "standalone-out.lock")
+                let st_real = ($standalone_proj | path join "mise.lock")
+                try {
+                    generate_expanded_lockfile ($standalone_proj | path join ".mise.toml") $st_out false $st_real
+                } catch {|e|
+                    chmod 0755 $unlistable_parent
+                    error make {msg: $e.msg}
+                }
+                chmod 0755 $unlistable_parent
+                assert ((((open --raw $st_out | from toml | get tools | get "http:sttool" | first).version)) == "5.0.0")
+            }
+
+            let win_raw = "url = \"file://C:\\\\Temp\\\\stage\\\\root\\\\repo\\\\plugins\\\\broker\\\\tool.exe\"\n"
+            let win_rewritten = (rewrite_staged_lock_paths $win_raw 'C:\Temp\stage\root\repo' 'C:\Temp\stage\root\repo' 'C:\work\my "app"')
+            assert ((($win_rewritten | from toml).url) == 'file://C:\work\my "app"\plugins\broker\tool.exe')
+
+            let stale_spaced_dir = ($isolated_dir | path join "dir with spaces")
+            mkdir $stale_spaced_dir
+            let stale_target = ($stale_spaced_dir | path join "stale target.lock")
+            let stale_lck = $"($stale_target).lazybox-lock"
+            let ns_info = (current_pid_namespace)
+            if $ns_info.known {
+                ({ns: $ns_info.id, ns_known: true, pid: 99999999} | to json -r) | save --raw -f $stale_lck
+                let reclaimed = (with_lockfile_mutex $stale_target { "ok" })
+                assert ($reclaimed == "ok")
+                assert (not ($stale_lck | path exists))
+                ({ns: $ns_info.id, ns_known: true, pid: $nu.pid, start_id: "reused:0"} | to json -r) | save --raw -f $stale_lck
+                let reused_reclaimed = (with_lockfile_mutex --max-attempts 2 $stale_target { "ok-reused" })
+                assert ($reused_reclaimed == "ok-reused")
+                assert (not ($stale_lck | path exists))
+            }
+            ({ns: "unknown:1", ns_known: false, pid: 99999999} | to json -r) | save --raw -f $stale_lck
+            let unknown_refused = (try {
+                with_lockfile_mutex --max-attempts 2 $stale_target { "bad" }
+                false
+            } catch {|e|
+                $e.msg | str contains "Timed out waiting for lockfile mutex"
+            })
+            rm -f $stale_lck
+            assert $unknown_refused
+            if $nu.os-info.name != "windows" {
+                let ln_dir = ((which ln | first).path | path dirname)
+                let no_host_ns = (with-env {PATH: []} { current_pid_namespace })
+                assert (($no_host_ns | describe -d).type == "record")
+                let ln_only_ok = (with-env {PATH: [$ln_dir]} {
+                    with_lockfile_mutex $stale_target { "ok-no-hostname" }
+                })
+                assert ($ln_only_ok == "ok-no-hostname")
+            }
+            mkdir $stale_lck
+            let dir_rejected = (try {
+                with_lockfile_mutex $stale_target { "bad" }
+                false
+            } catch {|e|
+                $e.msg | str contains "unexpected type dir"
+            })
+            rm -rf $stale_lck
+            assert $dir_rejected
+
+            let above_ws_parent = ($isolated_dir | path join "above-ws")
+            let ext_shared = ($above_ws_parent | path join "ext-shared")
+            let git_proj = ($above_ws_parent | path join "git-proj")
+            mkdir $ext_shared ($git_proj | path join ".git")
+            "7.3.1\n" | save -f ($ext_shared | path join "WS_VER")
+            let gp_bin = (($git_proj | path expand) | path join "gptool")
+            "#!/bin/sh\n" | save -f $gp_bin
+            if $nu.os-info.name != "windows" { chmod +x $gp_bin }
+            $"[settings]\nlockfile = true\n[tools.\"http:gptool\"]\nversion = \"{{ exec\(command='cat ../ext-shared/WS_VER'\) | trim }}\"\nurl = \"file://{{config_root}}/gptool\"\n" | save -f ($git_proj | path join ".mise.toml")
+            let gp_out = ($isolated_dir | path join "gp-out.lock")
+            generate_expanded_lockfile ($git_proj | path join ".mise.toml") $gp_out false ($git_proj | path join "mise.lock")
+            assert ((((open --raw $gp_out | from toml | get tools | get "http:gptool" | first).version)) == "7.3.1")
+
+            "2.0.0\n" | save -f ($dot_dir | path join "HOST_VER")
+            $"[settings]\nlockfile = true\n[tools.\"http:hosttool\"]\nversion = \"{{ exec\(command='cat HOST_VER'\) | trim }}\"\nurl = \"file://{{config_root}}/hosttool\"\n" | save -f ($dot_dir | path join ".mise.host.toml")
+            if $nu.os-info.name != "windows" { chmod 0555 $dot_dir }
+            generate_expanded_lockfile ($dot_dir | path join ".mise.host.toml") $isolated_out false $host_lock
+            generate_expanded_lockfile ($dot_dir | path join ".mise.host.toml") $isolated_out false $host_lock
+            if $nu.os-info.name != "windows" { chmod 0755 $dot_dir }
+            assert ($isolated_out | path exists)
+            assert ((open --raw $isolated_out) | str contains 'version = "2.0.0"')
+            assert ((open --raw $isolated_out) | str contains $"file://(($dot_dir | path expand))/hosttool")
+            assert (not ($host_lock | path exists))
+            [
+                {update: true, out: $host_lock}
+                {update: true, out: ($isolated_dir | path join "second-out.lock")}
+                {update: false, out: $isolated_out}
+            ] | par-each {|job|
+                generate_expanded_lockfile ($dot_dir | path join ".mise.host.toml") $job.out $job.update $host_lock
+            } | ignore
+            assert ($host_lock | path exists)
+            assert ((open --raw $host_lock) | str contains 'version = "2.0.0"')
+
+            let failed_absent = (try {
+                rm -f $host_lock
+                generate_expanded_lockfile ($dot_dir | path join ".mise.host.toml") $bad_out false $host_lock
+                false
+            } catch { true })
+            assert $failed_absent
+            assert (not ($host_lock | path exists))
+        }
+
+        let host_toml = ($dot_dir | path join ".mise.host.toml")
+        let host_lock = ($dot_dir | path join "mise.host.lock")
+        let isolated_out = ($isolated_dir | path join "isolated-out.lock")
+        let untrusted_state = ($isolated_dir | path join "untrusted-state")
+        let untrusted_data = ($isolated_dir | path join "untrusted-data")
+        let untrusted_cfg = ($isolated_dir | path join "untrusted-cfg")
+        let untrusted_sys = ($isolated_dir | path join "untrusted-sys")
+        let global_cfg = ($untrusted_cfg | path join "config.toml")
+        mkdir $untrusted_cfg $untrusted_data $untrusted_sys
+        with-env {CI: null, CONTINUOUS_INTEGRATION: null, GITHUB_ACTIONS: null, MISE_SYSTEM_DIR: $untrusted_sys, MISE_GLOBAL_CONFIG_FILE: $global_cfg, MISE_CONFIG_DIR: $untrusted_cfg, MISE_STATE_DIR: $untrusted_state, MISE_DATA_DIR: $untrusted_data, MISE_TRUSTED_CONFIG_PATHS: null, MISE_YES: null, MISE_CEILING_PATHS: (($dot_dir | path expand) | path dirname)} {
+            let untrusted_refused = (try {
+                generate_expanded_lockfile $host_toml $isolated_out false $host_lock
+                false
+            } catch {|e|
+                $e.msg | str contains "untrusted"
+            })
+            assert $untrusted_refused
+        }
+        let state_dir = ($isolated_dir | path join "mise-state")
+        let data_dir = ($isolated_dir | path join "mise-data")
+        with-env {CI: null, CONTINUOUS_INTEGRATION: null, GITHUB_ACTIONS: null, MISE_SYSTEM_DIR: $untrusted_sys, MISE_GLOBAL_CONFIG_FILE: $global_cfg, MISE_CONFIG_DIR: $untrusted_cfg, MISE_STATE_DIR: $state_dir, MISE_DATA_DIR: $data_dir, MISE_TRUSTED_CONFIG_PATHS: null, MISE_YES: null, MISE_CEILING_PATHS: (($dot_dir | path expand) | path dirname)} {
+            do { cd $dot_dir; ^mise trust --ignore $host_toml } | complete | ignore
+            let ignored_failed = (try {
+                generate_expanded_lockfile $host_toml $isolated_out false $host_lock
+                false
+            } catch {|e|
+                $e.msg | str contains "ignored"
+            })
+            assert $ignored_failed
+        }
+        let paranoid_state = ($isolated_dir | path join "paranoid-state")
+        let paranoid_data = ($isolated_dir | path join "paranoid-data")
+        with-env {CI: null, CONTINUOUS_INTEGRATION: null, GITHUB_ACTIONS: null, MISE_SYSTEM_DIR: $untrusted_sys, MISE_GLOBAL_CONFIG_FILE: $global_cfg, MISE_CONFIG_DIR: $untrusted_cfg, MISE_STATE_DIR: $paranoid_state, MISE_DATA_DIR: $paranoid_data, MISE_TRUSTED_CONFIG_PATHS: null, MISE_YES: null, MISE_PARANOID: "1", MISE_CEILING_PATHS: (($dot_dir | path expand) | path dirname)} {
+            let paranoid_untrusted = (try {
+                generate_expanded_lockfile $host_toml $isolated_out false $host_lock
+                false
+            } catch {|e|
+                $e.msg | str contains "untrusted"
+            })
+            assert $paranoid_untrusted
+            do { cd $dot_dir; ^mise trust $host_toml } | complete | ignore
+            generate_expanded_lockfile $host_toml $isolated_out false $host_lock
+            assert ($isolated_out | path exists)
+        }
+        let fake_home = ($isolated_dir | path join "fake-home")
+        let home_proj = ($fake_home | path join "home-proj")
+        let home_state = ($isolated_dir | path join "home-state")
+        let home_data = ($isolated_dir | path join "home-data")
+        mkdir $home_proj
+        "8.0.0\n" | save -f ($home_proj | path join "HVER")
+        let h_bin = (($home_proj | path expand) | path join "htool")
+        "#!/bin/sh\n" | save -f $h_bin
+        if $nu.os-info.name != "windows" { chmod +x $h_bin }
+        let home_toml = ($home_proj | path join ".mise.toml")
+        $"[settings]\nlockfile = true\n[tools.\"http:htool\"]\nversion = \"{{ exec\(command='cat HVER'\) | trim }}\"\nurl = \"file://{{config_root}}/htool\"\n" | save -f $home_toml
+        let home_out = ($isolated_dir | path join "home-out.lock")
+        with-env {CI: null, CONTINUOUS_INTEGRATION: null, GITHUB_ACTIONS: null, HOME: ($fake_home | path expand), USERPROFILE: ($fake_home | path expand), MISE_SYSTEM_DIR: $untrusted_sys, MISE_GLOBAL_CONFIG_FILE: $global_cfg, MISE_CONFIG_DIR: $untrusted_cfg, MISE_STATE_DIR: $home_state, MISE_DATA_DIR: $home_data, MISE_TRUSTED_CONFIG_PATHS: null, MISE_YES: null, MISE_CEILING_PATHS: (($home_proj | path expand) | path dirname)} {
+            do { cd $home_proj; ^mise trust $home_toml } | complete | ignore
+            generate_expanded_lockfile $home_toml $home_out false ($home_proj | path join "mise.lock")
+            assert ((((open --raw $home_out | from toml | get tools | get "http:htool" | first).version)) == "8.0.0")
+        }
+        if $nu.os-info.name != "windows" {
+            let fake_bin = ($isolated_dir | path join "fake-bin")
+            mkdir $fake_bin
+            "#!/bin/sh\nif [ \"$1\" = \"settings\" ]; then exit 2; fi\nexit 0\n" | save -f ($fake_bin | path join "mise")
+            chmod +x ($fake_bin | path join "mise")
+            let cur_p = if (($env.PATH | describe) == "string") { $env.PATH | split row (char esep) } else { $env.PATH }
+            let closed_on_settings_err = (with-env {PATH: ([$fake_bin ...$cur_p])} {
+                try {
+                    generate_expanded_lockfile $host_toml $isolated_out false $host_lock
+                    false
+                } catch {|e|
+                    $e.msg | str contains "mise settings get paranoid failed"
+                }
+            })
+            assert $closed_on_settings_err
+
+            let sc_proj = ($isolated_dir | path join "sc-proj")
+            mkdir ($sc_proj | path join ".mise" "locks")
+            "[tools]\nfoo = \"1.0.0\"\n" | save -f ($sc_proj | path join ".mise.toml")
+            "old-sidecar\n" | save --raw -f ($sc_proj | path join ".mise" "locks" "sub.lock")
+            r##'#!/bin/sh
+case "$1" in
+  settings) printf 'false\n' ;;
+  doctor) printf '{"ignored_config_files":[]}\n' ;;
+  config) printf '[{"path":"%s/.mise.toml"}]\n' "$PWD" ;;
+  trust) printf '%s/.mise.toml: trusted\n' "$PWD" ;;
+  lock)
+    if [ "$2" = "--sidecars" ]; then
+      printf '[{"lockfile":"mise.lock","sidecars":[".mise/locks/sub.lock"]}]\n'
+    else
+      mkdir -p .mise/locks
+      printf 'new-sidecar\n' > .mise/locks/sub.lock
+      printf 'new-lock\n' > mise.lock
+    fi
+    ;;
+esac
+'## | save --raw -f ($fake_bin | path join "mise")
+            chmod +x ($fake_bin | path join "mise")
+            let sc_alt = ($sc_proj | path join "alt.lock")
+            let sc_refused = (with-env {PATH: ([$fake_bin ...$cur_p])} {
+                try {
+                    generate_expanded_lockfile ($sc_proj | path join ".mise.toml") $sc_alt false ($sc_proj | path join "mise.lock")
+                    false
+                } catch {|e|
+                    $e.msg | str contains "Refusing to overwrite conflicting sidecar"
+                }
+            })
+            assert $sc_refused
+            assert ((open --raw ($sc_proj | path join ".mise" "locks" "sub.lock")) == "old-sidecar\n")
+            assert (not ($sc_alt | path exists))
+            "new-sidecar\n" | save --raw -f ($sc_proj | path join ".mise" "locks" "sub.lock")
+            with-env {PATH: ([$fake_bin ...$cur_p])} {
+                generate_expanded_lockfile ($sc_proj | path join ".mise.toml") $sc_alt false ($sc_proj | path join "mise.lock")
+            }
+            assert ($sc_alt | path exists)
+            let alias_refused = (with-env {PATH: ([$fake_bin ...$cur_p])} {
+                try {
+                    generate_expanded_lockfile ($sc_proj | path join ".mise.toml") ($sc_proj | path join ".mise.toml") false ($sc_proj | path join "mise.lock")
+                    false
+                } catch {|e|
+                    $e.msg | str contains "Refusing to write lockfile output over source Mise config"
+                }
+            })
+            assert $alias_refused
+            assert ((open --raw ($sc_proj | path join ".mise.toml")) | str contains 'foo = "1.0.0"')
+            let shared_exp = ($isolated_dir | path join "shared-exports")
+            mkdir ($shared_exp | path join ".mise" "locks")
+            "existing-a\n" | save --raw -f ($shared_exp | path join "a.lock")
+            "sidecar-a\n" | save --raw -f ($shared_exp | path join ".mise" "locks" "sub.lock")
+            let shared_refused = (with-env {PATH: ([$fake_bin ...$cur_p])} {
+                try {
+                    generate_expanded_lockfile ($sc_proj | path join ".mise.toml") ($shared_exp | path join "b.lock") false ($sc_proj | path join "mise.lock")
+                    false
+                } catch {|e|
+                    $e.msg | str contains "Refusing to overwrite conflicting sidecar"
+                }
+            })
+            assert $shared_refused
+            assert ((open --raw ($shared_exp | path join ".mise" "locks" "sub.lock")) == "sidecar-a\n")
+            assert (not (($shared_exp | path join "b.lock") | path exists))
+        }
+    } catch {|e|
+        rm -rf $dot_dir $isolated_dir
+        error make {msg: $e.msg}
+    }
+    rm -rf $dot_dir $isolated_dir
+
+    # Windows stubs only append `.exe` when `clean_name` has no extension.
+    let win_tool = {
+        tool_spec: "github:mikefarah/yq",
+        version: "v4.52.5",
+        platforms: {
+            "windows-x64": {
+                url: "https://example.com/yq.zip",
+                checksum: "sha256:1234"
+            }
+        }
+    }
+    let yq_win_toml = (build_toml_content {clean_name: "yq", original_name: "yq"} $win_tool false)
+    assert ($yq_win_toml | str contains 'bin = "yq.exe"')
+    let py_win_toml = (build_toml_content {clean_name: "python3.13", original_name: "python3.13"} $win_tool false)
+    assert ($py_win_toml | str contains 'bin = "python3.13.exe"')
+    for scripted in ["install-man-page.sh", "helper.cmd", "helper.bat", "helper.ps1", "helper.com", "tool.exe"] {
+        let scripted_toml = (build_toml_content {clean_name: $scripted, original_name: $scripted} $win_tool false)
+        assert (not ($scripted_toml | str contains $"($scripted).exe"))
+    }
+
+    # `yq` wrapper must quote `$DIR` paths containing spaces.
+    let spaced_prefix = "./prefix with spaces"
+    let spaced_bin = ($spaced_prefix | path join "bin")
+    let spaced_libexec = ($spaced_prefix | path join "libexec")
+    mkdir $spaced_bin $spaced_libexec
+    "# stub toml\n" | save -f ($spaced_bin | path join "yq.toml")
+    (build_yq_wrapper_content) | save -f ($spaced_bin | path join "yq")
+    chmod +x ($spaced_bin | path join "yq")
+    "#!/bin/sh\nif [ \"$1\" = \"tool-stub\" ]; then printf '%s\\n' \"$2\"; fi\n" | save -f ($spaced_libexec | path join "lazy-mise")
+    chmod +x ($spaced_libexec | path join "lazy-mise")
+    let yq_stub_target = (^/bin/sh ($spaced_bin | path join "yq") --version | str trim)
+    assert ($yq_stub_target | str contains "prefix with spaces/bin/yq_")
+    assert ($yq_stub_target | path exists)
+    if $nu.os-info.name != "windows" {
+        chmod 0555 $spaced_bin
+        let ro_ok = (do { ^/bin/sh ($spaced_bin | path join "yq") --version } | complete)
+        let ro_enforced = (try { "x" | save -f ($spaced_bin | path join ".ro_probe"); false } catch { true })
+        chmod 0755 $spaced_bin
+        rm -f ($spaced_bin | path join ".ro_probe")
+        assert ($ro_ok.exit_code == 0)
+        "# updated toml\n" | save -f ($spaced_bin | path join "yq.toml")
+        if $ro_enforced {
+            chmod 0555 $spaced_bin
+            let ro_stale = (do { ^/bin/sh ($spaced_bin | path join "yq") --version } | complete)
+            chmod 0755 $spaced_bin
+            assert ($ro_stale.exit_code != 0)
+        }
+        # Missing yq.toml fails refresh even when running as root in container CI.
+        rm -f ($spaced_bin | path join "yq.toml") $yq_stub_target
+        let missing_fail = (do { ^/bin/sh ($spaced_bin | path join "yq") --version } | complete)
+        assert ($missing_fail.exit_code != 0)
+    }
+
+    print "   ✓ All lazybox regression tests passed"
 }
 
 def test_integration [original_dir: string] {

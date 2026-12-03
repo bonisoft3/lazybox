@@ -66,33 +66,10 @@ export def get_platform_preference [tool_spec: string, platform: string] {
 
 # Get platform preference from aqua registry (gnu vs musl)
 export def get_aqua_platform_preference [tool_name: string, platform: string] {
-    # Parse platform to get os and arch for aqua registry matching
-    let parts = ($platform | split row "-")
-    if ($parts | length) != 2 {
+    if (resolve_aqua_target $platform) == null {
         return "musl"
     }
-    let os = $parts.0
-    let arch = $parts.1
 
-    # Map mise platform names to aqua registry GOOS/GOARCH values
-    let goos = match $os {
-        "linux" => "linux",
-        "darwin" => "darwin",
-        "windows" => "windows",
-        _ => {
-            return "musl"
-        }
-    }
-
-    let goarch = match $arch {
-        "amd64" => "amd64",
-        "arm64" => "arm64",
-        _ => {
-            return "musl"
-        }
-    }
-
-    # Fetch aqua registry YAML for this tool
     let registry_url = $"https://raw.githubusercontent.com/aquaproj/aqua-registry/main/pkgs/($tool_name)/registry.yaml"
 
     let registry_yaml = try {
@@ -101,31 +78,71 @@ export def get_aqua_platform_preference [tool_name: string, platform: string] {
         return "musl"
     }
 
+    parse_aqua_platform_preference $registry_yaml $platform
+}
+
+def resolve_aqua_target [platform: string] {
+    let parts = ($platform | split row "-")
+    if ($parts | length) != 2 {
+        return null
+    }
+
+    let goos = match $parts.0 {
+        "linux" => "linux",
+        "darwin" => "darwin",
+        "windows" => "windows",
+        _ => { return null }
+    }
+
+    let goarch = match $parts.1 {
+        "amd64" => "amd64",
+        "arm64" => "arm64",
+        _ => { return null }
+    }
+
+    {goos: $goos, goarch: $goarch}
+}
+
+export def parse_aqua_platform_preference [registry_yaml: string, platform: string] {
+    let target = (resolve_aqua_target $platform)
+    if $target == null {
+        return "musl"
+    }
+    let goos = $target.goos
+    let goarch = $target.goarch
+
     if ($registry_yaml | str trim | is-empty) {
         return "musl"
     }
 
-    # Parse YAML to find overrides
+    # `386: i386` in upstream aqua-registry replacements is an integer YAML key unless verbatim.
     let registry_data = try {
-        ($registry_yaml | from yaml)
+        ($registry_yaml | from yaml --key-resolution verbatim)
     } catch {
         return "musl"
     }
 
-    # Look for overrides in the packages
-    let packages = ($registry_data | get packages? | default [])
-    if ($packages | length) == 0 {
+    if ($registry_data == null) or (($registry_data | describe -d).type != "record") {
         return "musl"
     }
 
-    # Check each package for overrides that match our platform
+    let packages = ($registry_data | get packages? | default [])
+    if ($packages | is-empty) {
+        return "musl"
+    }
+
     for package in $packages {
+        if ($package | describe -d).type != "record" {
+            continue
+        }
         let overrides = ($package | get overrides? | default [])
         for override in $overrides {
+            if ($override | describe -d).type != "record" {
+                continue
+            }
             let override_goos = ($override | get goos? | default "")
             let override_goarch = ($override | get goarch? | default "")
 
-            # Check if this override matches our platform
             let matches = if ($override_goos != "") and ($override_goarch != "") {
                 ($override_goos == $goos) and ($override_goarch == $goarch)
             } else if ($override_goos != "") {
@@ -137,30 +154,30 @@ export def get_aqua_platform_preference [tool_name: string, platform: string] {
             }
 
             if $matches {
-                # Check if this override has gnu in the asset pattern or replacements
-                let asset = ($override | get asset? | default "")
+                let asset = ($override | get asset? | default "" | into string)
                 if ($asset | str contains "gnu") {
                     return "gnu"
                 }
 
-                # Check replacements in this override
                 let override_replacements = ($override | get replacements? | default {})
-                for repl_key in ($override_replacements | columns) {
-                    let repl_value = ($override_replacements | get $repl_key)
-                    if ($repl_value | str contains "gnu") {
-                        return "gnu"
+                if ($override_replacements | describe -d).type == "record" {
+                    for repl_key in ($override_replacements | columns) {
+                        let repl_value = ($override_replacements | get $repl_key | into string)
+                        if ($repl_value | str contains "gnu") {
+                            return "gnu"
+                        }
                     }
                 }
             }
         }
 
-        # Also check base replacements for musl -> gnu mappings
         let replacements = ($package | get replacements? | default {})
-        for replacement_key in ($replacements | columns) {
-            let replacement_value = ($replacements | get $replacement_key)
-            if ($replacement_key | str contains "musl") and ($replacement_value | str contains "gnu") {
-                # This tool has a musl->gnu replacement, preferring gnu
-                return "gnu"
+        if ($replacements | describe -d).type == "record" {
+            for replacement_key in ($replacements | columns) {
+                let replacement_value = ($replacements | get $replacement_key | into string)
+                if ($replacement_key | str contains "musl") and ($replacement_value | str contains "gnu") {
+                    return "gnu"
+                }
             }
         }
     }
